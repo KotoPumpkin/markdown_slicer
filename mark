@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""
+MarkdownDataPipeline — 从 OCR 提取的原始 Markdown 解析、清洗、语义聚合，
+并最终切分为带 YAML 元数据的 RAG 入库 Chunk。
+
+输入:  E:\\markdown_refinery\\markdown_input\\{pdf_subfolder}\\result.md
+输出:  E:\\markdown_refinery\\markdown_output\\{pdf_subfolder_name}.md
+       (每个 PDF 一个 .md 文件，内部多个 Chunk 由 --- 分隔)
+"""
+
+import os
+import re
+import json
+import math
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+
+# ============================================================
+# 1. 数据模型 (Data Models)
+# ============================================================
+
+@dataclass
+class Block:
+    """一个物理块，对应 OCR 输出的一个区域"""
+    page: int
+    block_id: int
+    label: str                # text, table, image, paragraph_title, header, footer, vision_footnote, ...
+    bbox: list[int]           # [x1, y1, x2, y2]
+    raw_lines: list[str]      # 原始文本行列表
+    content: str              # 清洗后的纯内容文本
+    image_path: Optional[str] = None  # 仅对图片 block 有效
+
+
+@dataclass
+class Section:
+    """一个语义段落，以一个标题为锚点"""
+    heading: str                    # 规范化标题，如 "### 1.1.1 概念界定"
+    heading_page: int = 0
+    heading_bbox: list[int] = field(default_factory=list)
+    blocks: list[Block] = field(default_factory=list)
+    has_table: bool = False
+    has_image: bool = False
+    images: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Chunk:
+    """切分后的一个 Chunk，包含 YAML 元数据和 Markdown 内容"""
+    chunk_id: str
+    parent_sections: list[str]
+    has_table: bool
+    has_image: bool
+    images: list[str]
+    source_blocks: list[dict]
+    markdown_content: str
+
+
+# ============================================================
+# 2. 正则表达式常量
+# ============================================================
+
+# 块元数据行:
+# ### 文本区域：Page X / Block Y / `label` / bbox `[x1,y1,x2,y2]`
+# bbox 前后可能有反引号，也可能没有
+BLOCK_META_RE = re.compile(
+    r'^###\s+(文本|表格|图片)区域[：:]?\s*'
+    r'Page\s*(\d+)\s*/\s*Block\s*(\d+)\s*/\s*'
+    r'[`´\u2018\u2019]?\s*([^`´\u2018\u2019/]+?)\s*[`´\u2018\u2019]?\s*/\s*bbox\s*[`´\u2018\u2019]?'
+    r'\[(\d+,\s*\d+,\s*\d+,\s*\d+)\][`´\u2018\u2019]?'
+)
+
+# 标题行:  ##### 后面跟任意个 # 再跟标题内容
+HEADING_LINE_RE = re.compile(r'^#####\s+#+\s+(.+)$')
+
+# 标题引用块: > Page X / Block Y / `paragraph_title` / bbox [...]
+TITLE_REF_RE = re.compile(
+    r'^>\s*Page\s*(\d+)\s*/\s*Block\s*(\d+)\s*/\s*'
+    r'[`´\u2018\u2019]?\s*(?:paragraph_title)\s*[`´\u2018\u2019]?\s*/\s*bbox\s*[`´\u2018\u2019]?'
+    r'\[([^\]]+)\][`´\u2018\u2019]?'
+)
+
+# 页面分隔
+PAGE_SEP_RE = re.compile(r'^##\s+Page\s+(\d+)\s*$')
+
+# 表格边界
+TABLE_START_RE = re.compile(r'^\*\*TableStart\*\*\s*$')
+TABLE_END_RE = re.compile(r'^\*\*TableEnd\*\*\s*$')
+
+# 图片行: ![描述](路径)
+IMAGE_LINE_RE = re.compile(r'^!\[([^\]]*)\]\(([^)]+)\)$')
+
+# 图片文件行: - 图片文件: `path`
+IMAGE_FILE_RE = re.compile(r'^-\s*图片文件[：:]\s*`(.+)`\s*$')
+
+# 无效图片关键词列表（匹配 OCR 标注中描述空图片/占位图片的文本）
+INVALID_IMAGE_KEYWORDS = [
+    "无实际图表", "未呈现", "未显示任何图表", "空白或缺失",
+    "不包含", "无法判断", "图片内容为空白", "图中未显示",
+    "仅呈现标题文字", "未提供实际信息", "未展示具体",
+    "仅显示标题", "无实质", "无实际图片", "中未显示任何",
+    "不能提供", "未包含图表",
+]
+
+
+# ============================================================
+# 3. MarkdownDataPipeline 类
+# ============================================================
+
+class MarkdownDataPipeline:
+    """
+    OCR 原始 Markdown 数据管道。
+
+    用法:
+        pipeline = MarkdownDataPipeline(max_chunk_size=800)
+        chunks = pipeline.process(raw_markdown_text)
+        pipeline.process_file("input/result.md", "output/doc_name.md")
+        pipeline.process_directory("markdown_input", "markdown_output")
+    """
+
+    def __init__(self, max_chunk_size: int = 800):
+        self.max_chunk_size = max_chunk_size
+
+    # -------------------------------------------------------
+    # 3.1 解析 (Parsing)
+    # -------------------------------------------------------
+
+    def _parse_blocks(self, text: str) -> list[Block]:
+        """
+        将原始 Markdown 文本解析为 Block 列表。
+        """
+        lines = text.split('\n')
+        blocks: list[Block] = []
+
+        current_page = 0
+        i = 0
+        n = len(lines)
+
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+
+            if not stripped:
+                i += 1
+                continue
+
+            # ---- 页面分隔符 ----
+            m = PAGE_SEP_RE.match(stripped)
+            if m:
+                current_page = int(m.group(1))
+                i += 1
+                continue
+
+            # ---- 标题行: ##### ## / ##### ### / ##### #### X.Y.Z 标题 ----
+            m = HEADING_LINE_RE.match(stripped)
+            if m:
+                heading_text = m.group(1).strip()
+                ref_page = current_page
+                ref_block = -1
+                ref_bbox = []
+                if i + 1 < n:
+                    next_line = lines[i + 1].strip()
+                    ref_m = TITLE_REF_RE.match(next_line)
+                    if ref_m:
+                        ref_page = int(ref_m.group(1))
+                        ref_block = int(ref_m.group(2))
+                        ref_bbox_str = ref_m.group(3)
+                        ref_bbox = [int(x.strip()) for x in ref_bbox_str.split(',')]
+                        i += 1  # skip reference line
+
+                normalized = self._normalize_heading(heading_text)
+                block = Block(
+                    page=ref_page,
+                    block_id=ref_block,
+                    label='paragraph_title',
+                    bbox=ref_bbox,
+                    raw_lines=[line],
+                    content=normalized,
+                )
+                blocks.append(block)
+                i += 1
+                continue
+
+            # ---- 引用行但前面没有 heading (独立引用行，跳过) ----
+            m = TITLE_REF_RE.match(stripped)
+            if m:
+                i += 1
+                continue
+
+            # ---- 块元数据行 ----
+            m = BLOCK_META_RE.match(stripped)
+            if m:
+                area_type = m.group(1)  # 文本/表格/图片
+                page_num = int(m.group(2))
+                block_id = int(m.group(3))
+                label = m.group(4)
+                bbox_str = m.group(5)
+                bbox = [int(x.strip()) for x in bbox_str.split(',')]
+
+                # 收集该块的所有内容行
+                content_lines = []
+                j = i + 1
+                while j < n:
+                    next_line = lines[j].strip()
+                    if not next_line:
+                        j += 1
+                        continue
+                    if (BLOCK_META_RE.match(next_line) or
+                        PAGE_SEP_RE.match(next_line) or
+                        HEADING_LINE_RE.match(next_line) or
+                        TITLE_REF_RE.match(next_line)):
+                        break
+                    content_lines.append(lines[j])
+                    j += 1
+
+                raw_content = '\n'.join(content_lines) if content_lines else ''
+
+                # 提取图片路径
+                image_path = None
+                for cl in content_lines:
+                    fm = IMAGE_FILE_RE.match(cl.strip())
+                    if fm:
+                        image_path = fm.group(1)
+                        break
+
+                block = Block(
+                    page=page_num,
+                    block_id=block_id,
+                    label=label,
+                    bbox=bbox,
+                    raw_lines=[line] + content_lines,
+                    content=raw_content,
+                    image_path=image_path,
+                )
+                blocks.append(block)
+                i = j
+                continue
+
+            i += 1
+
+        return blocks
+
+    # -------------------------------------------------------
+    # 3.2 清洗 (Cleaning)
+    # -------------------------------------------------------
+
+    def _clean_blocks(self, blocks: list[Block]) -> list[Block]:
+        """清洗过滤 Block 列表"""
+        cleaned = []
+        for block in blocks:
+            # 丢弃页眉/页脚/脚注
+            if block.label in ('header', 'footer', 'vision_footnote', 'header_image'):
+                continue
+            if 'header' in block.label:
+                continue
+
+            # 处理图片：检查有效性
+            if block.label in ('image', 'figure_title', 'chart', 'figure', 'diagram'):
+                alt_text = self._extract_alt_text(block.content)
+                if alt_text and any(kw in alt_text for kw in INVALID_IMAGE_KEYWORDS):
+                    continue
+                cleaned.append(block)
+                continue
+
+            # 表格：去掉 TableStart/TableEnd
+            if block.label == 'table':
+                block.content = self._clean_table_content(block.content)
+                cleaned.append(block)
+                continue
+
+            # 文本：保留原样
+            cleaned.append(block)
+
+        return cleaned
+
+    def _extract_alt_text(self, content: str) -> Optional[str]:
+        """从图片行提取 alt 文本"""
+        if not content:
+            return None
+        m = IMAGE_LINE_RE.match(content.strip())
+        if m:
+            return m.group(1)
+        for line in content.split('\n'):
+            m = IMAGE_LINE_RE.match(line.strip())
+            if m:
+                return m.group(1)
+        return None
+
+    def _clean_table_content(self, content: str) -> str:
+        """去掉 TableStart 和 TableEnd 标记"""
+        if not content:
+            return ''
+        lines = content.split('\n')
+        filtered = []
+        for line in lines:
+            stripped = line.strip()
+            if TABLE_START_RE.match(stripped) or TABLE_END_RE.match(stripped):
+                continue
+            filtered.append(line)
+        return '\n'.join(filtered).strip()
+
+    def _normalize_heading(self, heading: str) -> str:
+        """
+        规范化标题。
+        根据源格式决定目标层级：
+          ##### ##  标题  ->  ## 标题  (二级)
+          ##### ### 标题  ->  ### 标题 (三级)
+          ##### #### 标题 ->  #### 标题 (四级)
+        """
+        if heading.startswith('#'):
+            hash_count = len(heading) - len(heading.lstrip('#'))
+            level = min(hash_count, 6)
+            title_text = heading.lstrip('#').strip()
+            return f"{'#' * level} {title_text}"
+
+        # 尝试提取 # 层级（如 "### 1.1 xxx"）
+        hash_match = re.match(r'^(#+)\s+(.+)$', heading)
+        if hash_match:
+            level = min(len(hash_match.group(1)), 6)
+            title_text = hash_match.group(2)
+            return f"{'#' * level} {title_text}"
+
+        return f"### {heading}"
+
+    def _normalize_all_headings(self, blocks: list[Block]) -> list[Block]:
+        for block in blocks:
+            if block.label == 'paragraph_title':
+                if re.match(r'^#{1,6}\s+', block.content):
+                    continue
+                block.content = self._normalize_heading(block.content)
+        return blocks
+
+    # -------------------------------------------------------
+    # 3.3 聚合 (Aggregation)
+    # -------------------------------------------------------
+
+    def _aggregate_sections(self, blocks: list[Block]) -> list[Section]:
+        """
+        以规范化后的 Heading 为锚点，将 Block 聚合到 Section 中。
+        """
+        sections: list[Section] = []
+        heading_blocks = [b for b in blocks if b.label == 'paragraph_title']
+
+        heading_indices = []
+        for hb in heading_blocks:
+            try:
+                idx = blocks.index(hb)
+                heading_indices.append((idx, hb))
+            except ValueError:
+                pass
+
+        if not heading_indices:
+            content_blocks = [b for b in blocks if b.label != 'paragraph_title']
+            section = Section(heading="# 文档内容", blocks=content_blocks)
+            self._update_section_flags(section)
+            return [section]
+
+        for i, (idx, hb) in enumerate(heading_indices):
+            section = Section(
+                heading=hb.content,
+                heading_page=hb.page,
+                heading_bbox=hb.bbox,
+            )
+            start_pos = idx + 1
+            end_pos = len(blocks)
+            if i + 1 < len(heading_indices):
+                end_pos = heading_indices[i + 1][0]
+
+            for j in range(start_pos, end_pos):
+                if j < len(blocks):
+                    b = blocks[j]
+                    if b.label != 'paragraph_title':
+                        section.blocks.append(b)
+
+            self._update_section_flags(section)
+            sections.append(section)
+
+        # 处理第一个 heading 之前的 block
+        if heading_indices and heading_indices[0][0] > 0:
+            pre_blocks = blocks[:heading_indices[0][0]]
+            pre_blocks = [b for b in pre_blocks if b.label != 'paragraph_title']
+            if pre_blocks:
+                intro_section = Section(
+                    heading="# 前言/概述",
+                    blocks=pre_blocks,
+                )
+                self._update_section_flags(intro_section)
+                sections.insert(0, intro_section)
+
+        return sections
+
+    def _update_section_flags(self, section: Section):
+        has_table = False
+        has_image = False
+        images = []
+
+        for block in section.blocks:
+            if block.label == 'table':
+                has_table = True
+            if block.label in ('image', 'figure_title', 'chart', 'figure', 'diagram'):
+                has_image = True
+                if block.image_path:
+                    images.append(block.image_path)
+                else:
+                    m = IMAGE_LINE_RE.match(block.content.strip())
+                    if m:
+                        images.append(m.group(2))
+
+        section.has_table = has_table
+        section.has_image = has_image
+        section.images = images
+
+    # -------------------------------------------------------
+    # 3.4 切分 (Chunking)
+    # -------------------------------------------------------
+
+    def _chunk_sections(self, sections: list[Section]) -> list[Chunk]:
+        chunks: list[Chunk] = []
+        chunk_counter = 0
+        current_chunk_blocks: list[tuple[str, Block]] = []
+        current_chunk_size = 0
+        current_parent_sections: list[str] = []
+        current_has_table = False
+        current_has_image = False
+        current_images: list[str] = []
+        current_source_blocks: list[dict] = []
+
+        def flush_chunk():
+            nonlocal chunk_counter, current_chunk_blocks, current_chunk_size
+            nonlocal current_parent_sections, current_has_table, current_has_image
+            nonlocal current_images, current_source_blocks
+
+            if not current_chunk_blocks:
+                return
+
+            chunk_counter += 1
+            md_parts = []
+            last_heading = None
+            for h, block in current_chunk_blocks:
+                if h and h != last_heading:
+                    if last_heading is not None:
+                        md_parts.append('')
+                    md_parts.append(h)
+                    md_parts.append('')
+                    last_heading = h
+                if block and block.content:
+                    md_parts.append(block.content)
+                    md_parts.append('')
+
+            md_content = '\n'.join(md_parts).strip()
+
+            chunk = Chunk(
+                chunk_id=f"chunk_{chunk_counter}",
+                parent_sections=list(set(current_parent_sections)),
+                has_table=current_has_table,
+                has_image=current_has_image,
+                images=list(set(current_images)),
+                source_blocks=list(current_source_blocks),
+                markdown_content=md_content,
+            )
+            chunks.append(chunk)
+
+            current_chunk_blocks.clear()
+            current_chunk_size = 0
+            current_parent_sections.clear()
+            current_has_table = False
+            current_has_image = False
+            current_images.clear()
+            current_source_blocks.clear()
+
+        for section in sections:
+            parent_chain = self._get_parent_chain(section.heading, sections)
+
+            section_blocks_size = sum(len(b.content) for b in section.blocks)
+            section_total_size = section_blocks_size + len(section.heading)
+
+            if not current_chunk_blocks and section_total_size > self.max_chunk_size:
+                self._chunk_large_section(
+                    section, chunks, parent_chain, chunk_counter
+                )
+                chunk_counter = len(chunks)
+                continue
+
+            if (current_chunk_blocks and
+                current_chunk_size + section_total_size > self.max_chunk_size):
+                flush_chunk()
+
+            for p in parent_chain:
+                if p not in current_parent_sections:
+                    current_parent_sections.append(p)
+            current_has_table = current_has_table or section.has_table
+            current_has_image = current_has_image or section.has_image
+            for img in section.images:
+                if img not in current_images:
+                    current_images.append(img)
+
+            for block in section.blocks:
+                current_chunk_blocks.append((section.heading, block))
+                current_chunk_size += len(block.content)
+                sb = {
+                    'page': block.page,
+                    'block_id': block.block_id,
+                    'label': block.label,
+                    'bbox': block.bbox,
+                }
+                if sb not in current_source_blocks:
+                    current_source_blocks.append(sb)
+
+        flush_chunk()
+        return chunks
+
+    def _chunk_large_section(
+        self, section, chunks, parent_chain, chunk_counter
+    ):
+        counter = [chunk_counter]
+        current_blocks: list[tuple[str, Block]] = []
+        current_size = 0
+        current_source_blocks: list[dict] = []
+        current_images: list[str] = []
+
+        def flush_large():
+            nonlocal current_blocks, current_size, current_source_blocks, current_images
+            if not current_blocks:
+                return
+            counter[0] += 1
+            md_parts = [section.heading, '']
+            for h, block in current_blocks:
+                if block and block.content:
+                    md_parts.append(block.content)
+                    md_parts.append('')
+            md_content = '\n'.join(md_parts).strip()
+
+            chunk = Chunk(
+                chunk_id=f"chunk_{counter[0]}",
+                parent_sections=list(set(parent_chain)),
+                has_table=False,
+                has_image=bool(current_images),
+                images=list(set(current_images)),
+                source_blocks=list(current_source_blocks),
+                markdown_content=md_content,
+            )
+            chunks.append(chunk)
+            current_blocks = []
+            current_size = 0
+            current_source_blocks = []
+            current_images = []
+
+        for block in section.blocks:
+            block_size = len(block.content) if block else 0
+            if current_size + block_size > self.max_chunk_size and current_blocks:
+                flush_large()
+
+            current_blocks.append((section.heading, block))
+            current_size += block_size
+            sb = {
+                'page': block.page,
+                'block_id': block.block_id,
+                'label': block.label,
+                'bbox': block.bbox,
+            }
+            if sb not in current_source_blocks:
+                current_source_blocks.append(sb)
+            if block and block.label in ('image', 'figure_title', 'chart'):
+                if block.image_path and block.image_path not in current_images:
+                    current_images.append(block.image_path)
+                else:
+                    m = IMAGE_LINE_RE.match(block.content.strip())
+                    if m and m.group(2) not in current_images:
+                        current_images.append(m.group(2))
+
+        flush_large()
+
+    def _get_parent_chain(self, heading: str, all_sections: list[Section]) -> list[str]:
+        h_text = heading.lstrip('#').strip()
+        parts = h_text.split()
+        if not parts:
+            return [h_text]
+        number_part = parts[0]
+        title_part = ' '.join(parts[1:]) if len(parts) > 1 else ''
+
+        number_match = re.match(r'^(\d+(?:\.\d+)*)$', number_part)
+        if not number_match:
+            return [h_text]
+
+        numbers = number_part.split('.')
+        chain = []
+
+        for i in range(1, len(numbers) + 1):
+            target = '.'.join(numbers[:i])
+            found = False
+            for s in all_sections:
+                s_text = s.heading.lstrip('#').strip()
+                s_parts = s_text.split()
+                if s_parts and s_parts[0] == target:
+                    label = target + ' ' + ' '.join(s_parts[1:]) if len(s_parts) > 1 else target
+                    if label not in chain:
+                        chain.append(label)
+                    found = True
+                    break
+            if not found and target != h_text:
+                if target not in chain:
+                    chain.append(target)
+
+        return chain
+
+    # -------------------------------------------------------
+    # 3.5 合并跨页 Block
+    # -------------------------------------------------------
+
+    def _merge_cross_page_blocks(self, blocks: list[Block]) -> list[Block]:
+        """合并跨页的连续 block"""
+        if not blocks:
+            return []
+
+        merged: list[Block] = []
+        for block in blocks:
+            if not merged:
+                merged.append(block)
+                continue
+
+            last = merged[-1]
+
+            # 跨页表格合并
+            if (block.label == 'table' and last.label == 'table' and
+                block.page == last.page + 1):
+                last.content += '\n' + block.content
+                last.raw_lines.extend(block.raw_lines)
+                continue
+
+            # 跨页文本合并
+            if (block.label == 'text' and last.label == 'text' and
+                block.page == last.page + 1):
+                if last.content and not last.content.rstrip().endswith(('.', '。', '！', '？', '）', '"', '”', "'", '）')):
+                    last.content += '\n' + block.content
+                    last.raw_lines.extend(block.raw_lines)
+                    continue
+
+            merged.append(block)
+
+        return merged
+
+    # ============================================================
+    # 4. 主流程
+    # ============================================================
+
+    def process(self, raw_markdown: str) -> list[Chunk]:
+        blocks = self._parse_blocks(raw_markdown)
+        blocks = self._clean_blocks(blocks)
+        blocks = self._normalize_all_headings(blocks)
+        blocks = self._merge_cross_page_blocks(blocks)
+        sections = self._aggregate_sections(blocks)
+        chunks = self._chunk_sections(sections)
+        return chunks
+
+    def _format_chunk_markdown(self, chunk: Chunk) -> str:
+        parts = []
+        parts.append('---')
+        parts.append(f'chunk_id: {chunk.chunk_id}')
+        parts.append('parent_sections:')
+        if chunk.parent_sections:
+            for ps in chunk.parent_sections:
+                parts.append(f'  - "{ps}"')
+        else:
+            parts.append('  []')
+        parts.append(f'has_table: {str(chunk.has_table).lower()}')
+        parts.append(f'has_image: {str(chunk.has_image).lower()}')
+        parts.append('images:')
+        if chunk.images:
+            for img in chunk.images:
+                parts.append(f'  - "{img}"')
+        else:
+            parts.append('  []')
+        parts.append('source_blocks:')
+        for sb in chunk.source_blocks:
+            parts.append(f'  - page: {sb["page"]}')
+            parts.append(f'    block_id: {sb["block_id"]}')
+            parts.append(f'    label: {sb["label"]}')
+            parts.append(f'    bbox: {sb["bbox"]}')
+        parts.append('---')
+        parts.append('')
+        parts.append(chunk.markdown_content)
+        return '\n'.join(parts)
+
+    def process_file(self, input_path: str, output_path: str):
+        with open(input_path, 'r', encoding='utf-8') as f:
+            raw_text = f.read()
+
+        chunks = self.process(raw_text)
+
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, 'w', encoding='utf-8') as f:
+            for i, chunk in enumerate(chunks):
+                if i > 0:
+                    f.write('\n---\n\n')
+                formatted = self._format_chunk_markdown(chunk)
+                f.write(formatted)
+                f.write('\n')
+
+        print(f"  -> 已处理: {os.path.basename(input_path)}")
+        print(f"     -> 输出: {output_path}")
+        print(f"     -> 生成 {len(chunks)} 个 Chunk")
+        return chunks
+
+    def process_directory(self, input_dir: str = None, output_dir: str = None):
+        if input_dir is None:
+            input_dir = os.path.join(os.getcwd(), 'markdown_input')
+        if output_dir is None:
+            output_dir = os.path.join(os.getcwd(), 'markdown_output')
+
+        input_dir = os.path.abspath(input_dir)
+        output_dir = os.path.abspath(output_dir)
+
+        print(f"输入目录: {input_dir}")
+        print(f"输出目录: {output_dir}")
+        print()
+
+        os.makedirs(output_dir, exist_ok=True)
+
+        total_files = 0
+        total_chunks = 0
+        for entry in os.listdir(input_dir):
+            entry_path = os.path.join(input_dir, entry)
+            if os.path.isdir(entry_path):
+                result_md = os.path.join(entry_path, 'result.md')
+                if os.path.isfile(result_md):
+                    output_name = entry + '.md'
+                    output_path = os.path.join(output_dir, output_name)
+                    try:
+                        chunks = self.process_file(result_md, output_path)
+                        total_files += 1
+                        total_chunks += len(chunks)
+                    except Exception as e:
+                        print(f"  !! 处理失败: {entry}: {e}")
+
+        print(f"\n处理完成！共处理 {total_files} 个文件，生成 {total_chunks} 个 Chunk。")
+
+
+def main():
+    import sys
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='MarkdownDataPipeline — OCR Markdown 转 RAG Chunk 管道'
+    )
+    parser.add_argument(
+        '--input-dir', '-i',
+        default=os.path.join(os.getcwd(), 'markdown_input'),
+        help='输入目录 (默认: ./markdown_input)'
+    )
+    parser.add_argument(
+        '--output-dir', '-o',
+        default=os.path.join(os.getcwd(), 'markdown_output'),
+        help='输出目录 (默认: ./markdown_output)'
+    )
+    parser.add_argument(
+        '--max-chunk-size', '-m',
+        type=int,
+        default=800,
+        help='最大 Chunk 字数 (默认: 800)'
+    )
+    parser.add_argument(
+        '--file', '-f',
+        help='处理单个文件 (相对于 input_dir 的路径)'
+    )
+
+    args = parser.parse_args()
+
+    pipeline = MarkdownDataPipeline(max_chunk_size=args.max_chunk_size)
+
+    if args.file:
+        input_path = os.path.join(args.input_dir, args.file)
+        output_name = os.path.basename(os.path.dirname(input_path)) + '.md'
+        output_path = os.path.join(args.output_dir, output_name)
+        pipeline.process_file(input_path, output_path)
+    else:
+        pipeline.process_directory(args.input_dir, args.output_dir)
+
+
+if __name__ == '__main__':
+    main()
